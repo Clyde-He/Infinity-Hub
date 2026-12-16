@@ -25,15 +25,11 @@ the app into a broader native macOS device Hub.
 - Standard Bluetooth Battery Service display with connection priority
   `Wired USB → Bluetooth → 2.4 GHz`
 - Automatic Mouse fallback to the 2.4 GHz receiver
-- Disconnected wired endpoints are hidden immediately
-- The last wireless Mouse reading is retained for up to five minutes across
-  brief sleep or reconnect periods
-- An empty state is shown when no device remains available
-- Bluetooth Mouse battery is not republished because macOS already supplies
-  its native Bluetooth entry to the Batteries widget
-- Sources for a disconnected hardware profile are released immediately, so
-  only connected profiles remain in the Batteries widget
-- Both accessory sources are released when the app quits
+- If a battery reading stops arriving, the panel and any Infinity Hub Batteries widget entry keep the last percentage for up to 24 hours from the last successful read. Kept readings show no charging state and keep the last connection label. A fresh reading replaces the kept one.
+- Unplugging a receiver clears its Base and 2.4 GHz Mouse readings on the next poll for both hardware profiles. A wired Mouse also clears when it is unplugged and no receiver for its model is present.
+- Bluetooth Mouse readings can be kept in the panel without a receiver. macOS supplies the native Bluetooth entry in the Batteries widget.
+- Kept readings can return after relaunch once the first poll confirms they are still eligible. The panel shows an empty state when no live or kept readings are available.
+- All Infinity Hub accessory sources are released when the app quits.
 
 The app opens only each profile's vendor USB HID interface, non-exclusively.
 For Bluetooth it verifies the standard Device Information Service using model

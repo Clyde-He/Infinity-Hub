@@ -76,7 +76,8 @@ final class AMInfinity97BluetoothBatteryReader:
             chargingStatus: 0,
             level: cachedLevel,
             health: nil,
-            exists: true
+            exists: true,
+            lastReadAt: cachedAt
         )
     }
 
