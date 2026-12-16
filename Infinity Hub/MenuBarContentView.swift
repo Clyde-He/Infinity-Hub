@@ -112,11 +112,14 @@ struct MenuBarContentView: View {
     private func batteryRow(
         _ state: AccessoryDisplayState
     ) -> some View {
-        HStack(spacing: 8) {
+        let contentOpacity = state.isRetained ? keptContentOpacity : 1
+
+        return HStack(spacing: 8) {
             Image(systemName: state.kind.symbol)
                 .font(.system(size: 20, weight: .medium))
                 .foregroundStyle(state.isPresent ? Color.primary : Color.secondary)
                 .frame(width: 30, height: 30)
+                .opacity(contentOpacity)
 
             VStack(alignment: .leading, spacing: 8) {
                 HStack(alignment: .firstTextBaseline) {
@@ -138,7 +141,7 @@ struct MenuBarContentView: View {
 
                     if let level = state.level {
                         HStack(spacing: 2) {
-                            if state.isCharging || state.isCharged {
+                            if showsCharge(state) {
                                 Image(systemName: "bolt.fill")
                                     .font(.caption2)
                             }
@@ -149,9 +152,15 @@ struct MenuBarContentView: View {
                         .foregroundStyle(batteryColor(state))
                     }
                 }
+                .opacity(contentOpacity)
 
                 if state.level != nil {
                     levelBar(state: state)
+                        .opacity(contentOpacity)
+                }
+
+                if state.isRetained, let lastReadAt = state.lastReadAt {
+                    KeptReadingAge(lastReadAt: lastReadAt)
                 }
             }
             .padding(.bottom, 2)
@@ -160,6 +169,9 @@ struct MenuBarContentView: View {
         .padding(.leading, 8)
         .padding(.trailing, 20)
     }
+
+    /// Kept readings stay legible but recede behind live ones.
+    private let keptContentOpacity = 0.5
 
     private var cardBackground: some View {
         RoundedRectangle(cornerRadius: 8, style: .continuous)
@@ -280,11 +292,15 @@ struct MenuBarContentView: View {
 
     // MARK: - Color
 
+    private func showsCharge(_ state: AccessoryDisplayState) -> Bool {
+        !state.isRetained && (state.isCharging || state.isCharged)
+    }
+
     private func batteryColor(_ state: AccessoryDisplayState) -> Color {
         guard state.isPresent, let level = state.level else {
             return .secondary
         }
-        if state.isCharging || state.isCharged {
+        if showsCharge(state) {
             return .green
         }
         if level <= 10 {
@@ -297,13 +313,58 @@ struct MenuBarContentView: View {
     }
 }
 
+// MARK: - Kept reading age
+
+/// Shows how long ago a kept reading was taken, refreshed once a minute
+/// while the panel is visible. Rendering only; it never triggers a poll.
+private struct KeptReadingAge: View {
+    let lastReadAt: Date
+
+    var body: some View {
+        TimelineView(.periodic(from: lastReadAt, by: 60)) { context in
+            let age = context.date.timeIntervalSince(lastReadAt)
+            Text(Self.text(age: age, width: .abbreviated))
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+                .accessibilityLabel(Self.text(age: age, width: .wide))
+        }
+    }
+
+    /// "Updated just now", "Updated 12 min ago", "Updated 3 hr ago".
+    /// Ages are truncated, so a reading never looks newer than it is,
+    /// and stay within the 24-hour retention window (at most "23 hr").
+    static func text(
+        age: TimeInterval,
+        width: Duration.UnitsFormatStyle.UnitWidth
+    ) -> String {
+        guard age >= 60 else {
+            return String(localized: "Updated just now")
+        }
+        let elapsed = Duration.seconds(age).formatted(
+            .units(
+                allowed: [.hours, .minutes],
+                width: width,
+                maximumUnitCount: 1,
+                fractionalPart: .hide(rounded: .towardZero)
+            )
+        )
+        return String(localized: "Updated \(elapsed) ago")
+    }
+}
+
 #if DEBUG
 @MainActor
 private struct MenuBarContentPreview: View {
     @StateObject private var battery: BatteryViewModel
     @StateObject private var loginItem: LoginItemController
+    private let colorScheme: ColorScheme
 
-    init(deviceGroups: [AccessoryDisplayGroup]) {
+    init(
+        deviceGroups: [AccessoryDisplayGroup],
+        colorScheme: ColorScheme = .dark
+    ) {
+        self.colorScheme = colorScheme
         _battery = StateObject(
             wrappedValue: BatteryViewModel(
                 previewDeviceGroups: deviceGroups
@@ -326,8 +387,21 @@ private struct MenuBarContentPreview: View {
             RoundedRectangle(cornerRadius: 18, style: .continuous)
         )
         .padding(24)
-        .background(Color.black)
-        .preferredColorScheme(.dark)
+        .background(colorScheme == .dark ? Color.black : Color(white: 0.85))
+        .environment(\.colorScheme, colorScheme)
+    }
+}
+
+/// Light and dark side by side, for states whose dimming needs checking in both.
+@MainActor
+private struct MenuBarAppearancesPreview: View {
+    let deviceGroups: [AccessoryDisplayGroup]
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 0) {
+            MenuBarContentPreview(deviceGroups: deviceGroups, colorScheme: .light)
+            MenuBarContentPreview(deviceGroups: deviceGroups, colorScheme: .dark)
+        }
     }
 }
 
@@ -448,13 +522,91 @@ private enum MenuBarPreviewData {
         ),
     ]
 
+    static let keptMouse = [
+        AccessoryDisplayGroup(
+            id: "preview.kept.receiver",
+            title: nil,
+            items: [
+                mouse(
+                    id: "preview.kept.mouse",
+                    name: "Mouse",
+                    level: 64,
+                    connection: "2.4 GHz",
+                    keptFor: 12 * 60 + 20
+                ),
+                receiver(
+                    id: "preview.kept.receiver",
+                    name: "Receiver",
+                    level: 100
+                ),
+            ]
+        ),
+    ]
+
+    static let keptPair = [
+        AccessoryDisplayGroup(
+            id: "preview.kept97.receiver",
+            title: "AM Infinity .97",
+            items: [
+                mouse(
+                    id: "preview.kept97.mouse",
+                    name: "Mouse",
+                    level: 18,
+                    connection: "2.4 GHz",
+                    keptFor: 3 * 3600 + 40 * 60
+                ),
+                receiver(
+                    id: "preview.kept97.receiver",
+                    name: "Receiver",
+                    level: 82,
+                    keptFor: 45 * 60
+                ),
+            ]
+        ),
+        AccessoryDisplayGroup(
+            id: "preview.kept8k.receiver",
+            title: "AM Infinity",
+            items: [
+                mouse(
+                    id: "preview.kept8k.mouse",
+                    name: "Mouse",
+                    level: 80,
+                    connection: "2.4 GHz"
+                ),
+                receiver(
+                    id: "preview.kept8k.receiver",
+                    name: "Receiver",
+                    level: 100,
+                    isCharged: true
+                ),
+            ]
+        ),
+    ]
+
+    static let keptBluetooth = [
+        AccessoryDisplayGroup(
+            id: "preview.keptbt.mouse",
+            title: nil,
+            items: [
+                mouse(
+                    id: "preview.keptbt.mouse",
+                    name: "AM Infinity .97",
+                    level: 90,
+                    connection: "Bluetooth",
+                    keptFor: 25
+                ),
+            ]
+        ),
+    ]
+
     static let empty: [AccessoryDisplayGroup] = []
 
     private static func mouse(
         id: String,
         name: String,
         level: Int,
-        connection: String
+        connection: String,
+        keptFor age: TimeInterval? = nil
     ) -> AccessoryDisplayState {
         AccessoryDisplayState(
             id: id,
@@ -464,7 +616,9 @@ private enum MenuBarPreviewData {
             isPresent: true,
             isCharging: false,
             isCharged: false,
-            detail: connection
+            detail: connection,
+            lastReadAt: age.map { Date().addingTimeInterval(-$0) } ?? Date(),
+            isRetained: age != nil
         )
     }
 
@@ -472,7 +626,8 @@ private enum MenuBarPreviewData {
         id: String,
         name: String,
         level: Int,
-        isCharged: Bool = false
+        isCharged: Bool = false,
+        keptFor age: TimeInterval? = nil
     ) -> AccessoryDisplayState {
         AccessoryDisplayState(
             id: id,
@@ -482,7 +637,9 @@ private enum MenuBarPreviewData {
             isPresent: true,
             isCharging: false,
             isCharged: isCharged,
-            detail: nil
+            detail: nil,
+            lastReadAt: age.map { Date().addingTimeInterval(-$0) } ?? Date(),
+            isRetained: age != nil
         )
     }
 }
@@ -508,6 +665,24 @@ private enum MenuBarPreviewData {
 #Preview("Bluetooth + 8K") {
     MenuBarContentPreview(
         deviceGroups: MenuBarPreviewData.bluetoothAnd8K
+    )
+}
+
+#Preview("Kept Mouse · 2.4 GHz") {
+    MenuBarAppearancesPreview(
+        deviceGroups: MenuBarPreviewData.keptMouse
+    )
+}
+
+#Preview("Kept Pair · Two Receivers") {
+    MenuBarAppearancesPreview(
+        deviceGroups: MenuBarPreviewData.keptPair
+    )
+}
+
+#Preview("Kept Bluetooth Mouse") {
+    MenuBarAppearancesPreview(
+        deviceGroups: MenuBarPreviewData.keptBluetooth
     )
 }
 
