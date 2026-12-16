@@ -33,6 +33,14 @@ struct InfinityHubApp: App {
 final class AppDelegate: NSObject, NSApplicationDelegate {
     static weak var battery: BatteryViewModel?
 
+    #if !DEBUG
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        MainActor.assumeIsolated {
+            AppUpdater.shared.start()
+        }
+    }
+    #endif
+
     func applicationWillTerminate(_ notification: Notification) {
         MainActor.assumeIsolated {
             Self.battery?.stop()
