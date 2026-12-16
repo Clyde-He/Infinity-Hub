@@ -112,14 +112,11 @@ struct MenuBarContentView: View {
     private func batteryRow(
         _ state: AccessoryDisplayState
     ) -> some View {
-        let contentOpacity = state.isRetained ? keptContentOpacity : 1
-
-        return HStack(spacing: 8) {
+        HStack(spacing: 8) {
             Image(systemName: state.kind.symbol)
                 .font(.system(size: 20, weight: .medium))
                 .foregroundStyle(state.isPresent ? Color.primary : Color.secondary)
                 .frame(width: 30, height: 30)
-                .opacity(contentOpacity)
 
             VStack(alignment: .leading, spacing: 8) {
                 HStack(alignment: .firstTextBaseline) {
@@ -152,11 +149,9 @@ struct MenuBarContentView: View {
                         .foregroundStyle(batteryColor(state))
                     }
                 }
-                .opacity(contentOpacity)
 
                 if state.level != nil {
                     levelBar(state: state)
-                        .opacity(contentOpacity)
                 }
 
                 if state.isRetained, let lastReadAt = state.lastReadAt {
@@ -169,9 +164,6 @@ struct MenuBarContentView: View {
         .padding(.leading, 8)
         .padding(.trailing, 20)
     }
-
-    /// Kept readings stay legible but recede behind live ones.
-    private let keptContentOpacity = 0.5
 
     private var cardBackground: some View {
         RoundedRectangle(cornerRadius: 8, style: .continuous)
@@ -392,7 +384,7 @@ private struct MenuBarContentPreview: View {
     }
 }
 
-/// Light and dark side by side, for states whose dimming needs checking in both.
+/// Light and dark side by side, for states that need checking in both.
 @MainActor
 private struct MenuBarAppearancesPreview: View {
     let deviceGroups: [AccessoryDisplayGroup]
