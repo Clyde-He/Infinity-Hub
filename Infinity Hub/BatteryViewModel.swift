@@ -25,6 +25,32 @@ struct AccessoryDisplayState: Identifiable {
     let isCharging: Bool
     let isCharged: Bool
     let detail: String?
+    let lastReadAt: Date?
+    let isRetained: Bool
+
+    init(
+        id: String,
+        kind: AccessoryDisplayKind,
+        name: String,
+        level: Int?,
+        isPresent: Bool,
+        isCharging: Bool,
+        isCharged: Bool,
+        detail: String?,
+        lastReadAt: Date? = nil,
+        isRetained: Bool = false
+    ) {
+        self.id = id
+        self.kind = kind
+        self.name = name
+        self.level = level
+        self.isPresent = isPresent
+        self.isCharging = isCharging
+        self.isCharged = isCharged
+        self.detail = detail
+        self.lastReadAt = lastReadAt
+        self.isRetained = isRetained
+    }
 }
 
 struct AccessoryDisplayGroup: Identifiable {
@@ -35,15 +61,6 @@ struct AccessoryDisplayGroup: Identifiable {
 
 @MainActor
 final class BatteryViewModel: ObservableObject {
-    private struct CachedWirelessMouse {
-        let model: AMBatteryDeviceModel
-        let connection: AMMouseConnection
-        let reading: AMBatteryReading
-        let lastSeen: Date
-    }
-
-    private static let wirelessMouseRetentionInterval: TimeInterval = 5 * 60
-
     @Published private(set) var deviceGroups: [AccessoryDisplayGroup] = []
     @Published private(set) var message: String?
     @Published private(set) var isRefreshing = false
@@ -56,7 +73,6 @@ final class BatteryViewModel: ObservableObject {
     private var scheduledRefresh: DispatchWorkItem?
     private var isPolling = false
     private var isStopped = false
-    private var cachedWirelessMice: [String: CachedWirelessMouse] = [:]
 
     private var accessories: [AccessoryDisplayState] {
         deviceGroups.flatMap(\.items)
@@ -151,255 +167,67 @@ final class BatteryViewModel: ObservableObject {
         }
     }
 
-    private func apply(_ snapshot: AMBatterySnapshot) {
+    private func apply(_ result: AMBatteryPollResult) {
         guard !isStopped else { return }
         isPolling = false
         isRefreshing = false
-        message = snapshot.message
+        message = result.message
 
-        let groups = visibleGroups(
-            from: groupsRetainingWirelessMice(
-                snapshot.groups,
-                now: Date()
-            )
-        ).sorted {
+        let groups = result.groups.sorted {
             if $0.model.rawValue != $1.model.rawValue {
                 return $0.model.rawValue < $1.model.rawValue
             }
-            if $0.mouseExpected != $1.mouseExpected {
-                return $0.mouseExpected
+            if ($0.mouse != nil) != ($1.mouse != nil) {
+                return $0.mouse != nil
             }
             return $0.id < $1.id
         }
         deviceGroups = displayGroups(for: groups)
 
-        let missingMouseReading =
-            snapshot.groups.isEmpty || snapshot.groups.contains {
-                $0.mouseExpected && $0.mouse?.exists != true
-            }
-        scheduleNext(
-            after: missingMouseReading
-                ? amInfinityInitialRetryInterval
-                : amInfinityPollInterval
-        )
-    }
-
-    private func groupsRetainingWirelessMice(
-        _ groups: [AMBatteryDeviceGroup],
-        now: Date
-    ) -> [AMBatteryDeviceGroup] {
-        cachedWirelessMice = cachedWirelessMice.filter {
-            now.timeIntervalSince($0.value.lastSeen)
-                <= Self.wirelessMouseRetentionInterval
-        }
-
-        let activeGroupIDs = Set(groups.map(\.id))
-        cachedWirelessMice = cachedWirelessMice.filter {
-            $0.value.connection == .bluetooth
-                || activeGroupIDs.contains($0.key)
-        }
-
-        let hasFreshNonBluetoothInfinity97Mouse = groups.contains {
-            $0.model == .infinity97
-                && $0.mouseConnection != .bluetooth
-                && $0.mouse?.exists == true
-        }
-        if hasFreshNonBluetoothInfinity97Mouse {
-            cachedWirelessMice = cachedWirelessMice.filter {
-                !($0.value.model == .infinity97
-                    && $0.value.connection == .bluetooth)
-            }
-        }
-
-        for group in groups {
-            if group.receiverExpected && !group.mouseExpected {
-                cachedWirelessMice.removeValue(forKey: group.id)
-            }
-
-            guard group.mouseExpected else { continue }
-
-            if group.mouseConnection == .wiredUSB {
-                cachedWirelessMice.removeValue(forKey: group.id)
-                continue
-            }
-
-            guard let connection = group.mouseConnection,
-                  connection == .receiver || connection == .bluetooth,
-                  let reading = group.mouse,
-                  reading.exists
-            else {
-                continue
-            }
-
-            cachedWirelessMice[group.id] = CachedWirelessMouse(
-                model: group.model,
-                connection: connection,
-                reading: reading,
-                lastSeen: now
-            )
-        }
-
-        var retainedGroups = groups.map { group in
-            guard group.mouseExpected,
-                  group.mouse?.exists != true,
-                  let cachedMouse = cachedWirelessMice[group.id]
-            else {
-                return group
-            }
-
-            return AMBatteryDeviceGroup(
-                id: group.id,
-                model: group.model,
-                mouseExpected: true,
-                receiverExpected: group.receiverExpected,
-                mouseConnection: cachedMouse.connection,
-                mouse: cachedMouse.reading,
-                receiver: group.receiver
-            )
-        }
-
-        let retainedGroupIDs = Set(retainedGroups.map(\.id))
-        for (id, cachedMouse) in cachedWirelessMice
-        where cachedMouse.connection == .bluetooth
-            && !retainedGroupIDs.contains(id)
-        {
-            retainedGroups.append(
-                AMBatteryDeviceGroup(
-                    id: id,
-                    model: cachedMouse.model,
-                    mouseExpected: true,
-                    receiverExpected: false,
-                    mouseConnection: .bluetooth,
-                    mouse: cachedMouse.reading,
-                    receiver: nil
-                )
-            )
-        }
-
-        return retainedGroups
-    }
-
-    private func visibleGroups(
-        from groups: [AMBatteryDeviceGroup]
-    ) -> [AMBatteryDeviceGroup] {
-        groups.compactMap { group in
-            let mouse = group.mouse?.exists == true ? group.mouse : nil
-            let receiver =
-                group.receiver?.exists == true ? group.receiver : nil
-
-            guard mouse != nil || receiver != nil else { return nil }
-
-            return AMBatteryDeviceGroup(
-                id: group.id,
-                model: group.model,
-                mouseExpected: mouse != nil,
-                receiverExpected: receiver != nil,
-                mouseConnection: mouse == nil ? nil : group.mouseConnection,
-                mouse: mouse,
-                receiver: receiver
-            )
-        }
+        let pollInterval = result.needsMouseRetry
+            ? amInfinityInitialRetryInterval
+            : amInfinityPollInterval
+        let timeUntilExpiry = result.nextRetentionExpiry?.timeIntervalSinceNow
+            ?? pollInterval
+        scheduleNext(after: max(0, min(pollInterval, timeUntilExpiry)))
     }
 
     private func displayGroups(
-        for groups: [AMBatteryDeviceGroup]
+        for groups: [AMBatteryGroupReadings]
     ) -> [AccessoryDisplayGroup] {
-        if let onlyGroup = groups.first, groups.count == 1 {
-            return standaloneDisplayGroups(for: onlyGroup)
-        }
-
-        var displayGroups: [AccessoryDisplayGroup] = []
-
-        for group in groups {
-            let isCombined = endpointCount(in: group) > 1
+        groups.map { group in
+            let isCombined = group.mouse != nil && group.receiver != nil
             var items: [AccessoryDisplayState] = []
 
-            if group.mouseExpected {
+            if let mouse = group.mouse {
                 items.append(
                     displayState(
                         id: "\(group.id).mouse",
                         kind: .mouse,
-                        name:
-                            isCombined ? "Mouse" : group.model.compactMouseName,
-                        reading: group.mouse,
+                        name: isCombined ? "Mouse" : group.model.compactMouseName,
+                        reading: mouse,
                         connection: group.mouseConnection
                     )
                 )
             }
 
-            if group.receiverExpected {
+            if let receiver = group.receiver {
                 items.append(
                     displayState(
                         id: "\(group.id).receiver",
                         kind: .receiver,
-                        name:
-                            isCombined
-                                ? "Receiver"
-                                : group.model.compactReceiverName,
-                        reading: group.receiver
+                        name: isCombined ? "Receiver" : group.model.compactReceiverName,
+                        reading: receiver
                     )
                 )
             }
 
-            displayGroups.append(
-                AccessoryDisplayGroup(
-                    id: group.id,
-                    title: isCombined ? group.model.compactMouseName : nil,
-                    items: items
-                )
-            )
-        }
-
-        return displayGroups
-    }
-
-    private func standaloneDisplayGroups(
-        for group: AMBatteryDeviceGroup
-    ) -> [AccessoryDisplayGroup] {
-        let hasMultipleEndpoints = endpointCount(in: group) > 1
-        var items: [AccessoryDisplayState] = []
-
-        if group.mouseExpected {
-            items.append(
-                displayState(
-                    id: "\(group.id).mouse",
-                    kind: .mouse,
-                    name:
-                        hasMultipleEndpoints
-                            ? "Mouse"
-                            : group.model.compactMouseName,
-                    reading: group.mouse,
-                    connection: group.mouseConnection
-                )
-            )
-        }
-
-        if group.receiverExpected {
-            items.append(
-                displayState(
-                    id: "\(group.id).receiver",
-                    kind: .receiver,
-                    name:
-                        hasMultipleEndpoints
-                            ? "Receiver"
-                            : group.model.compactReceiverName,
-                    reading: group.receiver
-                )
-            )
-        }
-
-        return [
-            AccessoryDisplayGroup(
+            return AccessoryDisplayGroup(
                 id: group.id,
-                title: nil,
+                title: isCombined && groups.count > 1 ? group.model.compactMouseName : nil,
                 items: items
-            ),
-        ]
-    }
-
-    private func endpointCount(in group: AMBatteryDeviceGroup) -> Int {
-        (group.mouseExpected ? 1 : 0)
-            + (group.receiverExpected ? 1 : 0)
+            )
+        }
     }
 
     private func scheduleNext(after delay: TimeInterval) {
@@ -417,22 +245,9 @@ final class BatteryViewModel: ObservableObject {
         id: String,
         kind: AccessoryDisplayKind,
         name: String,
-        reading: AMBatteryReading?,
+        reading: AMBatteryReading,
         connection: AMMouseConnection? = nil
     ) -> AccessoryDisplayState {
-        guard let reading, reading.exists else {
-            return AccessoryDisplayState(
-                id: id,
-                kind: kind,
-                name: name,
-                level: nil,
-                isPresent: false,
-                isCharging: false,
-                isCharged: false,
-                detail: "Disconnected"
-            )
-        }
-
         return AccessoryDisplayState(
             id: id,
             kind: kind,
@@ -441,7 +256,9 @@ final class BatteryViewModel: ObservableObject {
             isPresent: true,
             isCharging: reading.isCharging,
             isCharged: reading.isCharged,
-            detail: connection?.label
+            detail: connection?.label,
+            lastReadAt: reading.lastReadAt,
+            isRetained: reading.isRetained
         )
     }
 }

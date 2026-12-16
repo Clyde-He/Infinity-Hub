@@ -68,19 +68,13 @@ behavior depend on a particular widget glyph.
 
 ## Lifetime and stale readings
 
-Mouse sleep is different from receiver removal:
+The panel and Batteries widget use the same retained readings. Each Mouse or Base percentage can be kept for up to 24 hours after its last successful read. A kept reading preserves its last connection label and clears charging information. The corresponding USB-backed widget source stays present with `Is Charging = false` and `Is Charged = false`. A fresh reading immediately replaces the kept value.
 
-- A temporary remote timeout may represent a sleeping Mouse. The app may keep
-  the last useful Mouse value while retrying.
-- Receiver removal means Base is no longer available and its source should be
-  released.
-- A wired Mouse may remain present while Base becomes absent.
-- Base may remain present while a wireless Mouse sleeps.
-- When an entire hardware profile disconnects, both of its sources are
-  released. Keeping registered sources with only `Is Present = false` can
-  leave stale entries visible in the Batteries widget.
-
-This is why Mouse and Base must not share one global connected flag.
+- With the receiver plugged in, a missing 2.4 GHz Mouse or Base reading can be kept while the app retries. A missing wired Mouse reading can be kept while its USB cable or a receiver for its model is present.
+- Unplugging a receiver clears its Base and 2.4 GHz Mouse readings on the next poll, including for the original 8K. Unplugging a wired Mouse without a receiver for its model clears its reading on the next poll. The app releases ineligible or expired widget sources.
+- A Bluetooth Mouse reading can be kept in the panel without a receiver. macOS owns the native Bluetooth widget entry.
+- The app saves the last percentages and timestamps. After relaunch, it waits for the first poll before restoring eligible readings and drops expired or ineligible ones.
+- Quitting releases every Infinity Hub widget source. A kept source can be created again once the first poll after relaunch confirms it is eligible.
 
 ## Polling
 

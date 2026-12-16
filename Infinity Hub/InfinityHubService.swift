@@ -5,11 +5,29 @@ import IOKit.hid
 let amInfinityPollInterval: TimeInterval = 60
 let amInfinityInitialRetryInterval: TimeInterval = 5
 
-struct AMBatteryReading: Equatable {
+struct AMBatteryReading {
     let chargingStatus: Int
     let level: Int
     let health: Int?
     let exists: Bool
+    let lastReadAt: Date
+    let isRetained: Bool
+
+    init(
+        chargingStatus: Int,
+        level: Int,
+        health: Int?,
+        exists: Bool,
+        lastReadAt: Date = Date(),
+        isRetained: Bool = false
+    ) {
+        self.chargingStatus = chargingStatus
+        self.level = level
+        self.health = health
+        self.exists = exists
+        self.lastReadAt = lastReadAt
+        self.isRetained = isRetained
+    }
 
     var isCharging: Bool {
         chargingStatus == 1
@@ -24,7 +42,7 @@ struct AMBatteryReading: Equatable {
     }
 }
 
-enum AMMouseConnection: Equatable {
+enum AMMouseConnection: String, Codable {
     case wiredUSB
     case bluetooth
     case receiver
@@ -41,7 +59,7 @@ enum AMMouseConnection: Equatable {
     }
 }
 
-enum AMBatteryDeviceModel: Int, Hashable {
+enum AMBatteryDeviceModel: Int, Codable {
     case infinity97
     case infinity8K
 
@@ -107,11 +125,11 @@ enum AMBatteryDeviceModel: Int, Hashable {
     }
 }
 
-struct AMBatteryDeviceGroup: Equatable, Identifiable {
+struct AMBatteryDeviceGroup {
     let id: String
     let model: AMBatteryDeviceModel
     let mouseExpected: Bool
-    let receiverExpected: Bool
+    let receiverPresent: Bool
     let mouseConnection: AMMouseConnection?
     let mouse: AMBatteryReading?
     let receiver: AMBatteryReading?
@@ -127,8 +145,147 @@ struct AMBatterySnapshot {
     )
 }
 
+struct AMBatteryGroupReadings {
+    let id: String
+    let model: AMBatteryDeviceModel
+    let mouseConnection: AMMouseConnection?
+    let mouse: AMBatteryReading?
+    let receiver: AMBatteryReading?
+}
+
+struct AMBatteryPollResult {
+    let groups: [AMBatteryGroupReadings]
+    let message: String?
+    let needsMouseRetry: Bool
+    let nextRetentionExpiry: Date?
+}
+
+private struct AMBatteryRetention {
+    static let lifetime: TimeInterval = 24 * 60 * 60
+
+    struct LastReading: Codable, Equatable {
+        let level: Int
+        let lastReadAt: Date
+
+        init(_ reading: AMBatteryReading) {
+            level = reading.level
+            lastReadAt = reading.lastReadAt
+        }
+
+        func kept(at now: Date) -> AMBatteryReading? {
+            guard now.timeIntervalSince(lastReadAt) < AMBatteryRetention.lifetime
+            else { return nil }
+
+            return AMBatteryReading(
+                chargingStatus: 0,
+                level: level,
+                health: nil,
+                exists: true,
+                lastReadAt: lastReadAt,
+                isRetained: true
+            )
+        }
+    }
+
+    struct LastGroup: Codable, Equatable {
+        let model: AMBatteryDeviceModel
+        let mouseConnection: AMMouseConnection?
+        let mouse: LastReading?
+        let receiver: LastReading?
+    }
+
+    var history: [String: LastGroup]
+
+    mutating func apply(
+        to groups: [AMBatteryDeviceGroup],
+        now: Date
+    ) -> [AMBatteryGroupReadings] {
+        let groupsByID = Dictionary(
+            groups.map { ($0.id, $0) },
+            uniquingKeysWith: { first, _ in first }
+        )
+        let receiverModels = Set(
+            groups.filter(\.receiverPresent).map(\.model)
+        )
+        // The readers select one live transport per model, with USB preferred.
+        let liveMouseConnections = Dictionary(
+            groups.compactMap { group -> (AMBatteryDeviceModel, AMMouseConnection)? in
+                guard group.mouse?.exists == true,
+                      let connection = group.mouseConnection
+                else { return nil }
+                return (group.model, connection)
+            },
+            uniquingKeysWith: { first, _ in first }
+        )
+        let absentGroupIDs = history.keys.filter { groupsByID[$0] == nil }
+        var resolved: [AMBatteryGroupReadings] = []
+
+        for id in groups.map(\.id) + absentGroupIDs.sorted() {
+            let current = groupsByID[id]
+            let previous = history[id]
+            guard let model = current?.model ?? previous?.model else { continue }
+
+            let liveMouse = current?.mouse.flatMap { $0.exists ? $0 : nil }
+            let liveReceiver = current?.receiver.flatMap { $0.exists ? $0 : nil }
+            let receiverPresent = current?.receiverPresent == true
+            var mouse = liveMouse
+            var mouseConnection = current?.mouseConnection
+
+            if mouse == nil, let previous, let connection = previous.mouseConnection {
+                let liveConnection = liveMouseConnections[model]
+                let superseded = liveConnection != nil && liveConnection != connection
+                let canKeepMouse: Bool
+                switch connection {
+                case .wiredUSB:
+                    // Wired devices have separate IDs from their profile's receivers.
+                    canKeepMouse = current?.mouseConnection == .wiredUSB
+                        || receiverModels.contains(model)
+                case .bluetooth:
+                    canKeepMouse = true
+                case .receiver:
+                    canKeepMouse = receiverPresent
+                }
+
+                if canKeepMouse && !superseded {
+                    mouse = previous.mouse?.kept(at: now)
+                    mouseConnection = connection
+                }
+            }
+
+            let receiver = liveReceiver
+                ?? (receiverPresent ? previous?.receiver?.kept(at: now) : nil)
+            guard mouse != nil || receiver != nil else {
+                history.removeValue(forKey: id)
+                continue
+            }
+
+            let resolvedConnection = mouse == nil ? nil : mouseConnection
+            history[id] = LastGroup(
+                model: model,
+                mouseConnection: resolvedConnection,
+                mouse: mouse.map(LastReading.init),
+                receiver: receiver.map(LastReading.init)
+            )
+            resolved.append(
+                AMBatteryGroupReadings(
+                    id: id,
+                    model: model,
+                    mouseConnection: resolvedConnection,
+                    mouse: mouse,
+                    receiver: receiver
+                )
+            )
+        }
+
+        return resolved
+    }
+}
+
 final class InfinityHubService: @unchecked Sendable {
+    private static let retainedReadingsKey = "AMBatteryLastReadings"
+
     private let readers: [any AMBatteryProfileReader]
+    private var retention: AMBatteryRetention
     private var powerSources: [String: AccessoryPowerSource] = [:]
 
     init() {
@@ -136,12 +293,28 @@ final class InfinityHubService: @unchecked Sendable {
             AMInfinity97BatteryReader(),
             OriginalAMInfinityBatteryReader(),
         ]
+        let history = UserDefaults.standard.data(forKey: Self.retainedReadingsKey)
+            .flatMap {
+                try? PropertyListDecoder().decode(
+                    [String: AMBatteryRetention.LastGroup].self,
+                    from: $0
+                )
+            }
+        retention = AMBatteryRetention(history: history ?? [:])
     }
 
-    func poll() -> AMBatterySnapshot {
+    func poll() -> AMBatteryPollResult {
         let snapshots = readers.map { $0.read() }
-        let groups = snapshots.flatMap(\.groups)
+        let currentGroups = snapshots.flatMap(\.groups)
         var messages = snapshots.compactMap(\.message)
+        let previousHistory = retention.history
+        let groups = retention.apply(to: currentGroups, now: Date())
+
+        if retention.history != previousHistory,
+           let data = try? PropertyListEncoder().encode(retention.history)
+        {
+            UserDefaults.standard.set(data, forKey: Self.retainedReadingsKey)
+        }
 
         do {
             try updatePowerSources(for: groups)
@@ -151,9 +324,19 @@ final class InfinityHubService: @unchecked Sendable {
             )
         }
 
-        return AMBatterySnapshot(
+        let nextRetentionExpiry = groups
+            .flatMap { [$0.mouse, $0.receiver].compactMap { $0 } }
+            .filter(\.isRetained)
+            .map { $0.lastReadAt.addingTimeInterval(AMBatteryRetention.lifetime) }
+            .min()
+
+        return AMBatteryPollResult(
             groups: groups,
-            message: messages.isEmpty ? nil : messages.joined(separator: "\n")
+            message: messages.isEmpty ? nil : messages.joined(separator: "\n"),
+            needsMouseRetry: currentGroups.isEmpty || currentGroups.contains {
+                $0.mouseExpected && $0.mouse?.exists != true
+            },
+            nextRetentionExpiry: nextRetentionExpiry
         )
     }
 
@@ -164,11 +347,12 @@ final class InfinityHubService: @unchecked Sendable {
     }
 
     private func updatePowerSources(
-        for groups: [AMBatteryDeviceGroup]
+        for groups: [AMBatteryGroupReadings]
     ) throws {
         let groupsByModel = Dictionary(grouping: groups, by: \.model)
         var modelIndices: [AMBatteryDeviceModel: Int] = [:]
         var activeKeys: Set<String> = []
+        var firstPublishError: Error?
 
         for group in groups {
             let modelCount = groupsByModel[group.model]?.count ?? 1
@@ -188,7 +372,11 @@ final class InfinityHubService: @unchecked Sendable {
                     vendorID: group.model.vendorID,
                     productID: group.model.mouseProductID
                 )
-                try source.publish(reading)
+                do {
+                    try source.publish(reading)
+                } catch {
+                    firstPublishError = firstPublishError ?? error
+                }
             }
 
             if let reading = group.receiver {
@@ -202,7 +390,11 @@ final class InfinityHubService: @unchecked Sendable {
                     vendorID: group.model.vendorID,
                     productID: group.model.receiverProductID
                 )
-                try source.publish(reading)
+                do {
+                    try source.publish(reading)
+                } catch {
+                    firstPublishError = firstPublishError ?? error
+                }
             }
         }
 
@@ -210,6 +402,10 @@ final class InfinityHubService: @unchecked Sendable {
         where !activeKeys.contains(key) {
             powerSources[key]?.close()
             powerSources.removeValue(forKey: key)
+        }
+
+        if let firstPublishError {
+            throw firstPublishError
         }
     }
 
@@ -501,20 +697,26 @@ private struct HIDConnection {
 
 private final class HIDDeviceCollection {
     let manager: IOHIDManager
-    let devices: [IOHIDDevice]
+    let devices: [(device: IOHIDDevice, isOpen: Bool)]
+    let openError: BatteryServiceError?
     private var isClosed = false
 
-    init(manager: IOHIDManager, devices: [IOHIDDevice]) {
+    init(
+        manager: IOHIDManager,
+        devices: [(device: IOHIDDevice, isOpen: Bool)],
+        openError: BatteryServiceError?
+    ) {
         self.manager = manager
         self.devices = devices
+        self.openError = openError
     }
 
     func close() {
         guard !isClosed else { return }
         isClosed = true
-        devices.forEach {
+        for (device, isOpen) in devices where isOpen {
             _ = IOHIDDeviceClose(
-                $0,
+                device,
                 IOOptionBits(kIOHIDOptionsTypeNone)
             )
         }
@@ -541,7 +743,11 @@ private final class AMInfinity97BatteryReader: AMBatteryProfileReader {
             let connections = try openDevices(
                 productID: AMInfinity97Protocol.wiredMouseProductID
             )
-            for device in connections.devices {
+            defer { connections.close() }
+            if let error = connections.openError {
+                errors.append("Wired mouse: \(error.localizedDescription)")
+            }
+            for (device, isOpen) in connections.devices {
                 groups.append(
                     AMBatteryDeviceGroup(
                         id: hidDeviceIdentifier(
@@ -550,21 +756,20 @@ private final class AMInfinity97BatteryReader: AMBatteryProfileReader {
                         ),
                         model: .infinity97,
                         mouseExpected: true,
-                        receiverExpected: false,
+                        receiverPresent: false,
                         mouseConnection: .wiredUSB,
-                        mouse: readMouse(device, remote: false),
+                        mouse: isOpen ? readMouse(device, remote: false) : nil,
                         receiver: nil
                     )
                 )
             }
-            connections.close()
         } catch BatteryServiceError.deviceNotFound {
         } catch {
             errors.append("Wired mouse: \(error.localizedDescription)")
         }
 
         let hasWiredMouseReading = groups.contains {
-            $0.mouseConnection == .wiredUSB && $0.mouse != nil
+            $0.mouseConnection == .wiredUSB && $0.mouse?.exists == true
         }
         if !hasWiredMouseReading, let bluetoothMouse {
             groups.append(
@@ -572,7 +777,7 @@ private final class AMInfinity97BatteryReader: AMBatteryProfileReader {
                     id: "infinity-97-bluetooth",
                     model: .infinity97,
                     mouseExpected: true,
-                    receiverExpected: false,
+                    receiverPresent: false,
                     mouseConnection: .bluetooth,
                     mouse: bluetoothMouse,
                     receiver: nil
@@ -586,11 +791,14 @@ private final class AMInfinity97BatteryReader: AMBatteryProfileReader {
             let connections = try openDevices(
                 productID: AMInfinity97Protocol.dongleProductID
             )
-            for device in connections.devices {
-                let readings = readDongle(
-                    device,
-                    includeMouse: includeReceiverMouse
-                )
+            defer { connections.close() }
+            if let error = connections.openError {
+                errors.append("Receiver: \(error.localizedDescription)")
+            }
+            for (device, isOpen) in connections.devices {
+                let readings = isOpen
+                    ? readDongle(device, includeMouse: includeReceiverMouse)
+                    : (mouse: nil, base: nil)
                 groups.append(
                     AMBatteryDeviceGroup(
                         id: hidDeviceIdentifier(
@@ -599,7 +807,7 @@ private final class AMInfinity97BatteryReader: AMBatteryProfileReader {
                         ),
                         model: .infinity97,
                         mouseExpected: includeReceiverMouse,
-                        receiverExpected: true,
+                        receiverPresent: true,
                         mouseConnection:
                             includeReceiverMouse ? .receiver : nil,
                         mouse: readings.mouse,
@@ -607,7 +815,6 @@ private final class AMInfinity97BatteryReader: AMBatteryProfileReader {
                     )
                 )
             }
-            connections.close()
         } catch BatteryServiceError.deviceNotFound {
         } catch {
             errors.append("Receiver: \(error.localizedDescription)")
@@ -677,30 +884,22 @@ private final class AMInfinity97BatteryReader: AMBatteryProfileReader {
             )
         }
 
-        var openedDevices: [IOHIDDevice] = []
-        var firstOpenFailure: IOReturn?
-        for device in devices {
+        var firstOpenError: BatteryServiceError?
+        let deviceStates = devices.map { device in
             let result = IOHIDDeviceOpen(
                 device,
                 IOOptionBits(kIOHIDOptionsTypeNone)
             )
-            if result == kIOReturnSuccess {
-                openedDevices.append(device)
-            } else if firstOpenFailure == nil {
-                firstOpenFailure = result
+            if result != kIOReturnSuccess, firstOpenError == nil {
+                firstOpenError = .deviceOpen(result)
             }
-        }
-
-        guard !openedDevices.isEmpty else {
-            IOHIDManagerClose(manager, IOOptionBits(kIOHIDOptionsTypeNone))
-            throw BatteryServiceError.deviceOpen(
-                firstOpenFailure ?? kIOReturnError
-            )
+            return (device: device, isOpen: result == kIOReturnSuccess)
         }
 
         return HIDDeviceCollection(
             manager: manager,
-            devices: openedDevices
+            devices: deviceStates,
+            openError: deviceStates.contains { $0.isOpen } ? nil : firstOpenError
         )
     }
 
@@ -890,20 +1089,23 @@ private final class OriginalAMInfinityBatteryReader: AMBatteryProfileReader {
 
     func read() -> AMBatterySnapshot {
         var groupID: String?
+        var mouse: AMBatteryReading?
+        var receiver: AMBatteryReading?
+        var message: String?
 
         do {
-            let connection = try open()
+            let connection = try open(groupID: &groupID)
             defer { connection.close() }
-            let id = hidDeviceIdentifier(
-                connection.device,
-                prefix: "infinity-8k-receiver"
-            )
-            groupID = id
 
             let receiverStatus = try queryReceiverStatus(
                 device: connection.device
             )
-            let mouse: AMBatteryReading?
+            receiver = AMBatteryReading(
+                chargingStatus: 0,
+                level: receiverStatus.receiverLevel,
+                health: nil,
+                exists: true
+            )
             if receiverStatus.mouseIsOnline {
                 let battery = try queryMouseBattery(
                     device: connection.device
@@ -914,54 +1116,32 @@ private final class OriginalAMInfinityBatteryReader: AMBatteryProfileReader {
                     health: nil,
                     exists: battery.enabled != 0
                 )
-            } else {
-                mouse = nil
             }
-            let receiver = AMBatteryReading(
-                chargingStatus: 0,
-                level: receiverStatus.receiverLevel,
-                health: nil,
-                exists: true
-            )
+        } catch BatteryServiceError.deviceNotFound {
+            return .disconnected
+        } catch {
+            message = "Original Infinity: \(error.localizedDescription)"
+        }
 
-            return AMBatterySnapshot(
-                groups: [
+        return AMBatterySnapshot(
+            groups: groupID.map { id in
+                [
                     AMBatteryDeviceGroup(
                         id: id,
                         model: .infinity8K,
                         mouseExpected: true,
-                        receiverExpected: true,
-                        mouseConnection:
-                            receiverStatus.mouseIsOnline ? .receiver : nil,
+                        receiverPresent: true,
+                        mouseConnection: .receiver,
                         mouse: mouse,
                         receiver: receiver
                     ),
-                ],
-                message: nil
-            )
-        } catch BatteryServiceError.deviceNotFound {
-            return .disconnected
-        } catch {
-            return AMBatterySnapshot(
-                groups: groupID.map {
-                    [
-                        AMBatteryDeviceGroup(
-                            id: $0,
-                            model: .infinity8K,
-                            mouseExpected: true,
-                            receiverExpected: true,
-                            mouseConnection: nil,
-                            mouse: nil,
-                            receiver: nil
-                        ),
-                    ]
-                } ?? [],
-                message: "Original Infinity: \(error.localizedDescription)"
-            )
-        }
+                ]
+            } ?? [],
+            message: message
+        )
     }
 
-    private func open() throws -> HIDConnection {
+    private func open(groupID: inout String?) throws -> HIDConnection {
         let manager = IOHIDManagerCreate(
             kCFAllocatorDefault,
             IOOptionBits(kIOHIDOptionsTypeNone)
@@ -1053,6 +1233,7 @@ private final class OriginalAMInfinityBatteryReader: AMBatteryProfileReader {
             throw BatteryServiceError.unexpectedInterface(failed.1)
         }
 
+        groupID = hidDeviceIdentifier(device, prefix: "infinity-8k-receiver")
         let deviceResult = IOHIDDeviceOpen(
             device,
             IOOptionBits(kIOHIDOptionsTypeNone)
@@ -1267,7 +1448,6 @@ private final class AccessoryPowerSource {
     private let productID: Int
     private var source: IOPSPowerSourceID?
     private var lastReading: AMBatteryReading?
-    private var isPublishedPresent = false
 
     init(
         name: String,
@@ -1284,22 +1464,13 @@ private final class AccessoryPowerSource {
     }
 
     func publish(_ reading: AMBatteryReading) throws {
-        guard reading.exists else {
-            try markAbsent()
-            return
-        }
+        guard reading.level != lastReading?.level
+            || reading.chargingStatus != lastReading?.chargingStatus
+        else { return }
 
-        guard reading != lastReading || !isPublishedPresent else { return }
         try createIfNeeded()
-        try setDetails(reading: reading, present: true)
+        try setDetails(reading: reading)
         lastReading = reading
-        isPublishedPresent = true
-    }
-
-    func markAbsent() throws {
-        guard source != nil, isPublishedPresent else { return }
-        try setDetails(reading: lastReading, present: false)
-        isPublishedPresent = false
     }
 
     func close() {
@@ -1307,7 +1478,6 @@ private final class AccessoryPowerSource {
         _ = IOPSReleasePowerSource(source)
         self.source = nil
         lastReading = nil
-        isPublishedPresent = false
     }
 
     deinit {
@@ -1323,27 +1493,19 @@ private final class AccessoryPowerSource {
         }
     }
 
-    private func setDetails(
-        reading: AMBatteryReading?,
-        present: Bool
-    ) throws {
+    private func setDetails(reading: AMBatteryReading) throws {
         guard let source else { return }
-
-        let level = reading?.level ?? 0
-        let isCharging = present && (reading?.isCharging ?? false)
-        let isCharged = present && (reading?.isCharged ?? false)
-        let externalPower = present && (reading?.isExternallyPowered ?? false)
 
         let details: [String: Any] = [
             "Name": name,
             "Type": "Accessory Source",
             "Transport Type": "USB",
-            "Power Source State": externalPower ? "AC Power" : "Battery Power",
-            "Current Capacity": level,
+            "Power Source State": reading.isExternallyPowered ? "AC Power" : "Battery Power",
+            "Current Capacity": reading.level,
             "Max Capacity": 100,
-            "Is Present": present,
-            "Is Charging": isCharging,
-            "Is Charged": isCharged,
+            "Is Present": true,
+            "Is Charging": reading.isCharging,
+            "Is Charged": reading.isCharged,
             "Vendor ID": vendorID,
             "Product ID": productID,
             "Accessory Category": category,
