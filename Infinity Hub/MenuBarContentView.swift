@@ -317,7 +317,7 @@ private struct KeptReadingAge: View {
             let age = context.date.timeIntervalSince(lastReadAt)
             Text(Self.text(age: age, width: .abbreviated))
                 .font(.caption)
-                .foregroundStyle(.secondary)
+                .foregroundStyle(.tertiary)
                 .lineLimit(1)
                 .accessibilityLabel(Self.text(age: age, width: .wide))
         }
