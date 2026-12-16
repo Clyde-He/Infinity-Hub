@@ -4,6 +4,9 @@ import SwiftUI
 struct MenuBarContentView: View {
     @ObservedObject var battery: BatteryViewModel
     @ObservedObject var loginItem: LoginItemController
+    #if !DEBUG
+    @ObservedObject var updater = AppUpdater.shared
+    #endif
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -247,6 +250,13 @@ struct MenuBarContentView: View {
                         set: { loginItem.setEnabled($0) }
                     )
                 )
+
+                #if !DEBUG
+                Button("Check for Updates…") {
+                    updater.checkForUpdates()
+                }
+                .disabled(!updater.canCheckForUpdates)
+                #endif
 
                 Divider()
 

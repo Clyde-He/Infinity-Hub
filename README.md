@@ -30,6 +30,7 @@ the app into a broader native macOS device Hub.
 - Bluetooth Mouse readings can be kept in the panel without a receiver. macOS supplies the native Bluetooth entry in the Batteries widget.
 - Kept readings can return after relaunch once the first poll confirms they are still eligible. The panel shows an empty state when no live or kept readings are available.
 - All Infinity Hub accessory sources are released when the app quits.
+- Sparkle checks for app updates automatically. Release builds also offer Check for Updates… in the panel's gear menu.
 
 The app opens only each profile's vendor USB HID interface, non-exclusively.
 For Bluetooth it verifies the standard Device Information Service using model
