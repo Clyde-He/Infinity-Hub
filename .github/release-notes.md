@@ -1,22 +1,15 @@
 ## New
 
-- View battery levels for supported AM Infinity mice and receivers directly
-  from the macOS menu bar.
-- Connect over wired USB, Bluetooth, or a 2.4 GHz receiver with automatic
-  connection priority.
-- Publish USB-backed battery sources to the built-in macOS Batteries widget.
-- Optionally launch Infinity Hub automatically when you sign in.
+- Update Infinity Hub from inside the app. It checks for new versions automatically, and you can check at any time with Check for Updates… in the panel's gear menu.
 
 ## Improvements
 
-- Group a paired mouse and receiver into one compact, divided card.
-- Keep multiple device groups easy to distinguish with compact product
-  headers and stable ordering.
-- Retain the last wireless mouse battery reading for up to five minutes during
-  brief sleep or reconnect periods.
-- Hide disconnected wired devices immediately and show an empty state when no
-  devices remain.
+- Keep showing the last battery level of a mouse or receiver for up to 24 hours after it stops reporting, such as when the mouse turns off, goes to sleep, or disconnects. Its card shows how long ago the level was updated.
+- Keep the last battery level in the macOS Batteries widget too, for a wired or 2.4 GHz mouse and for the receiver.
+- Keep last battery levels when you quit and reopen Infinity Hub.
 
 ## Installation
 
 Download the signed and notarized ZIP from this release, extract it, and move Infinity Hub to Applications.
+
+Infinity Hub 1.0.0 can't update itself. If you use it, quit it and install this version the same way, replacing the old copy. After that, you can update from inside the app.
